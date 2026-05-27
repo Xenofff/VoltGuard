@@ -1,0 +1,94 @@
+name: VoltGuard
+options:
+  bundleIdPrefix: com.voltguard
+  deploymentTarget:
+    macOS: "11.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+schemes:
+  VoltGuard:
+    build:
+      targets:
+        VoltGuard: all
+        VoltGuardHelper: build
+      parallelizeBuild: true
+    run:
+      config: Debug
+      executable: VoltGuard
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+targets:
+  VoltGuard:
+    type: application
+    platform: macOS
+    sources:
+      - path: VoltGuard
+        excludes:
+          - "Info.plist"
+          - "VoltGuard.entitlements"
+      - path: VoltGuardCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voltguard.app
+        INFOPLIST_FILE: VoltGuard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: VoltGuard/VoltGuard.entitlements
+        PRODUCT_NAME: VoltGuard
+    dependencies:
+      - target: VoltGuardHelper
+        embed: false
+    postBuildScripts:
+      - name: "Embed Helper XPC Service"
+        script: |
+          helper_src="${BUILT_PRODUCTS_DIR}/VoltGuardHelper.xpc"
+          install_dir="${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}/Contents/Library/LaunchServices"
+          if [ -d "${helper_src}" ]; then
+            mkdir -p "${install_dir}"
+            rm -rf "${install_dir}/VoltGuardHelper.xpc"
+            ditto "${helper_src}" "${install_dir}/VoltGuardHelper.xpc"
+            echo "Embedded helper: ${install_dir}/VoltGuardHelper.xpc"
+          else
+            echo "warning: Helper not found at ${helper_src}"
+          fi
+        basedOnDependencyAnalysis: false
+
+  VoltGuardHelper:
+    type: bundle
+    platform: macOS
+    sources:
+      - path: VoltGuardHelper
+        excludes:
+          - "Info.plist"
+          - "VoltGuardHelper.entitlements"
+      - path: VoltGuardCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voltguard.helper
+        INFOPLIST_FILE: VoltGuardHelper/Info.plist
+        CODE_SIGN_ENTITLEMENTS: VoltGuardHelper/VoltGuardHelper.entitlements
+        WRAPPER_EXTENSION: xpc
+        MACH_O_TYPE: mh_execute
+        PRODUCT_NAME: VoltGuardHelper
+        COMBINE_HIDPI_IMAGES: "NO"
+        GENERATE_INFOPLIST_FILE: "NO"
+
+  VoltGuardTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: VoltGuardTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voltguard.tests
+    dependencies:
+      - target: VoltGuard
