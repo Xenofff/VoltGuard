@@ -38,10 +38,5 @@
     <false/>
     <key>NSSupportsSuddenTermination</key>
     <false/>
-    <key>SMPrivilegedExecutables</key>
-    <dict>
-        <key>com.voltguard.helper</key>
-        <string>anchor apple generic and identifier "com.voltguard.helper" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.4] /* exists */)</string>
-    </dict>
 </dict>
 </plist>

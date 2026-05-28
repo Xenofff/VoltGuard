@@ -5,6 +5,77 @@ import IOKit.ps
 import Combine
 import SwiftUI
 
+// MARK: - BatteryHardwareReader
+
+/// Reads advanced battery metrics directly from the `AppleSmartBattery` IORegistry node.
+/// This is the most reliable source for cycle count, temperature, amperage, and capacity data.
+private struct BatteryHardwareReader {
+    struct Snapshot: Equatable {
+        var cycleCount: Int?
+        var temperatureCelsius: Double?
+        var designCapacity: Int?
+        var maxCapacity: Int?
+        var currentCapacity: Int?
+        var voltageVolts: Double?
+        var amperageMilliamps: Int?
+    }
+
+    func readSnapshot() -> Snapshot? {
+        let service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != IO_OBJECT_NULL else {
+            VoltGuardLogger.debug("AppleSmartBattery service not found", category: .battery)
+            return nil
+        }
+        defer { IOObjectRelease(service) }
+
+        var properties: Unmanaged<CFMutableDictionary>?
+        let kr = IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0)
+        guard kr == KERN_SUCCESS,
+              let dict = properties?.takeRetainedValue() as? [String: Any] else {
+            VoltGuardLogger.debug("Failed to read AppleSmartBattery properties (kern_return_t=\(kr))", category: .battery)
+            return nil
+        }
+
+        func intValue(_ key: String) -> Int? {
+            if let n = dict[key] as? Int { return n }
+            if let n = dict[key] as? Int64 { return Int(n) }
+            if let n = dict[key] as? UInt64 { return Int(clamping: n) }
+            if let n = dict[key] as? NSNumber { return n.intValue }
+            return nil
+        }
+
+        func doubleValue(_ key: String) -> Double? {
+            if let d = dict[key] as? Double { return d }
+            if let n = dict[key] as? NSNumber { return n.doubleValue }
+            return nil
+        }
+
+        let cycleCount = intValue("CycleCount")
+
+        // Temperature is reported in centi-degrees Celsius.
+        let temperatureC = intValue("Temperature").map { Double($0) / 100.0 }
+
+        let designCapacity = intValue("DesignCapacity")
+        let maxCapacity = intValue("MaxCapacity")
+        let currentCapacity = intValue("CurrentCapacity")
+
+        // Voltage is typically reported in millivolts.
+        let voltageV = intValue("Voltage").map { Double($0) / 1000.0 } ?? doubleValue("Voltage")
+
+        let amperage = intValue("Amperage")
+
+        return Snapshot(
+            cycleCount: cycleCount,
+            temperatureCelsius: temperatureC,
+            designCapacity: designCapacity,
+            maxCapacity: maxCapacity,
+            currentCapacity: currentCapacity,
+            voltageVolts: voltageV,
+            amperageMilliamps: amperage
+        )
+    }
+}
+
 @MainActor
 final class BatteryManager: ObservableObject {
     static let shared = BatteryManager()
@@ -13,79 +84,67 @@ final class BatteryManager: ObservableObject {
     @Published private(set) var isLowPowerModeAvailable: Bool = true
 
     private var powerSourceRunLoopSource: CFRunLoopSource?
-    private var timerTask: Task<Void, Never>?
     private let notificationCenter = NotificationCenter.default
     private var notificationObserver: NSObjectProtocol?
+    private let hardwareReader = BatteryHardwareReader()
+    private var isMonitoring = false
 
     private init() {
-        startMonitoring()
+        // Monitoring is started by the app lifecycle (AppDelegate).
     }
 
-    deinit {
-        Task { @MainActor in
-            stopMonitoring()
-        }
-    }
+    // Singleton; no deinit cleanup needed in practice.
 
     // MARK: - Public Monitoring Control
 
     func startMonitoring() {
+        guard !isMonitoring else { return }
+        isMonitoring = true
         VoltGuardLogger.info("Starting battery monitoring", category: .battery)
         setupPowerSourceNotifications()
-        startPeriodicUpdates()
+        refreshBatteryInfo()
     }
 
     func stopMonitoring() {
+        guard isMonitoring else { return }
+        isMonitoring = false
         VoltGuardLogger.info("Stopping battery monitoring", category: .battery)
         if let source = powerSourceRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
+            powerSourceRunLoopSource = nil
         }
-        timerTask?.cancel()
-        timerTask = nil
         if let observer = notificationObserver {
             NotificationCenter.default.removeObserver(observer)
+            notificationObserver = nil
         }
     }
 
     func refreshBatteryInfo() {
-        batteryInfo = readBatteryInfo()
+        let info = readBatteryInfo()
+        if info != batteryInfo {
+            batteryInfo = info
+        }
     }
 
     // MARK: - Battery Info Reading
 
     private func readBatteryInfo() -> BatteryInfo {
-        let info = readBatteryInfoFromIOPowerSources()
-        if info != .empty { return info }
-        return readBatteryInfoFromIOKit()
-    }
+        let hw = hardwareReader.readSnapshot()
+        let ps = readPowerSourceSnapshot()
 
-    private func readBatteryInfoFromIOPowerSources() -> BatteryInfo {
-        let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue()
-        guard let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
-            return .empty
-        }
+        let currentCapacity = hw?.currentCapacity ?? ps.currentCapacity ?? 0
+        let maxCapacity = hw?.maxCapacity ?? ps.maxCapacity ?? 0
+        let designCapacity = hw?.designCapacity ?? ps.designCapacity ?? maxCapacity
+        let cycleCount = hw?.cycleCount ?? 0
 
-        for source in sources {
-            if let description = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any] {
-                let info = parsePowerSourceDescription(description)
-                if info != BatteryInfo.empty { return info }
-            }
-        }
-        return .empty
-    }
+        let temperatureC = hw?.temperatureCelsius ?? 0
+        let voltageV = hw?.voltageVolts ?? 0
+        let amperage = hw?.amperageMilliamps ?? 0
 
-    private func parsePowerSourceDescription(_ dict: [String: Any]) -> BatteryInfo {
-        let currentCapacity = dict[kIOPSCurrentCapacityKey] as? Int ?? 0
-        let maxCapacity = dict[kIOPSMaxCapacityKey] as? Int ?? 0
-        let designCapacity = dict["DesignCapacity"] as? Int ?? maxCapacity
-        let cycleCount = dict["CycleCount"] as? Int ?? 0
-        let temperatureRaw = dict[kIOPSTemperatureKey] as? Int ?? 0
-        let temperatureCelsius = Double(temperatureRaw) / 100.0
-
-        let isCharging = dict[kIOPSIsChargingKey] as? Bool ?? false
-        let isConnected = dict[kIOPSPowerSourceStateKey] as? String == "AC Power"
-        let isCharged = dict[kIOPSIsChargedKey] as? Bool ?? false
-        let isFinished = dict["IsFinishedCharging"] as? Bool ?? false
+        let isCharging = ps.isCharging ?? false
+        let isConnected = ps.isConnectedToAC ?? false
+        let isCharged = ps.isCharged ?? false
+        let isFinished = ps.isFinishedCharging ?? false
 
         let chargingState: ChargingState = {
             if isCharged || isFinished { return .fullyCharged }
@@ -95,11 +154,9 @@ final class BatteryManager: ObservableObject {
         }()
 
         let powerSource: PowerSource = isConnected ? .acPower : .batteryPower
-        let wattsInput = (dict[kIOPSPowerAdapterWattsKey] as? Int).map { Double($0) } ?? 0
-        let voltage = (dict[kIOPSVoltageKey] as? Int).map { Double($0) / 1000.0 } ?? 0
-        let amperage = dict[kIOPSCurrentKey] as? Int ?? 0
-        let timeRemaining = dict[kIOPSTimeToEmptyKey] as? Int ?? 0
-        let timeToFull = dict[kIOPSTimeToFullChargeKey] as? Int ?? 0
+        let wattsInput = ps.wattsInput ?? 0
+        let timeRemaining = TimeInterval((ps.timeToEmptyMinutes ?? 0) * 60)
+        let timeToFull = TimeInterval((ps.timeToFullMinutes ?? 0) * 60)
         let health = calculateHealth(current: maxCapacity, design: designCapacity)
         let healthPct = designCapacity > 0 ? Int((Double(maxCapacity) / Double(designCapacity)) * 100.0) : 100
 
@@ -108,84 +165,66 @@ final class BatteryManager: ObservableObject {
             maxCapacity: maxCapacity,
             designCapacity: designCapacity,
             cycleCount: cycleCount,
-            temperature: temperatureCelsius,
-            voltage: voltage,
+            temperature: temperatureC,
+            voltage: voltageV,
             amperage: amperage,
             chargingState: chargingState,
             powerSource: powerSource,
             wattsInput: wattsInput,
-            timeRemaining: TimeInterval(timeRemaining * 60),
-            timeToFull: TimeInterval(timeToFull * 60),
+            timeRemaining: timeRemaining,
+            timeToFull: timeToFull,
             isCharging: isCharging,
             batteryHealth: health,
             batteryHealthPercentage: healthPct
         )
     }
 
-    private func readBatteryInfoFromIOKit() -> BatteryInfo {
-        let service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard service != IO_OBJECT_NULL else {
-            VoltGuardLogger.debug("AppleSmartBattery service not found", category: .battery)
-            return BatteryInfo.empty
-        }
-        defer { IOObjectRelease(service) }
+    private struct PowerSourceSnapshot {
+        var currentCapacity: Int?
+        var maxCapacity: Int?
+        var designCapacity: Int?
+        var isCharging: Bool?
+        var isConnectedToAC: Bool?
+        var isCharged: Bool?
+        var isFinishedCharging: Bool?
+        var wattsInput: Double?
+        var timeToEmptyMinutes: Int?
+        var timeToFullMinutes: Int?
+    }
 
-        var properties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let props = properties?.takeRetainedValue() as? [String: Any] else {
-            return BatteryInfo.empty
-        }
-
-        let currentCapacity = props["AppleRawCurrentCapacity"] as? Int ?? 0
-        let maxCapacity = props["AppleRawMaxCapacity"] as? Int ?? 0
-        let designCapacity = props["DesignCapacity"] as? Int ?? maxCapacity
-        let cycleCount = props["CycleCount"] as? Int ?? 0
-
-        let tempRaw = props["Temperature"] as? Int ?? 0
-        let temperature = Double(tempRaw) / 100.0
-        let voltage = (props["Voltage"] as? Int).map { Double($0) / 1000.0 } ?? 0
-        let amperage = props["Amperage"] as? Int ?? 0
-
-        let isChargingVal = props["IsCharging"] as? Bool ?? false
-        let isConnectedVal = props["ExternalConnected"] as? Bool ?? false
-        let isFullyChargedVal = props["FullyCharged"] as? Bool ?? false
-
-        let chargingState: ChargingState
-        if isFullyChargedVal || (isConnectedVal && !isChargingVal && currentCapacity >= maxCapacity - 1) {
-            chargingState = .fullyCharged
-        } else if isChargingVal {
-            chargingState = .charging
-        } else if isConnectedVal {
-            chargingState = .paused
-        } else {
-            chargingState = .discharging
+    private func readPowerSourceSnapshot() -> PowerSourceSnapshot {
+        let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue()
+        guard let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
+            return PowerSourceSnapshot()
         }
 
-        let powerSource: PowerSource = isConnectedVal ? .acPower : .batteryPower
-        let wattsIn = (props["SystemPower"] as? Int).map { Double($0) / 1000.0 } ?? 0
-        let timeRemaining = TimeInterval((props["TimeRemaining"] as? Int ?? 0) * 60)
-        let timeToFull = TimeInterval((props["AvgTimeToFull"] as? Int ?? 0) * 60)
+        for source in sources {
+            guard let description = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any] else {
+                continue
+            }
 
-        let health = calculateHealth(current: maxCapacity, design: designCapacity)
-        let healthPct = designCapacity > 0 ? Int((Double(maxCapacity) / Double(designCapacity)) * 100.0) : 100
+            let isPresent = (description[kIOPSIsPresentKey as String] as? Bool) ?? true
+            if !isPresent { continue }
 
-        return BatteryInfo(
-            currentCapacity: currentCapacity,
-            maxCapacity: maxCapacity,
-            designCapacity: designCapacity,
-            cycleCount: cycleCount,
-            temperature: temperature,
-            voltage: voltage,
-            amperage: amperage,
-            chargingState: chargingState,
-            powerSource: powerSource,
-            wattsInput: wattsIn,
-            timeRemaining: timeRemaining,
-            timeToFull: timeToFull,
-            isCharging: isChargingVal,
-            batteryHealth: health,
-            batteryHealthPercentage: healthPct
-        )
+            let isCharging = description[kIOPSIsChargingKey as String] as? Bool
+            let isConnected = (description[kIOPSPowerSourceStateKey as String] as? String) == "AC Power"
+            let isCharged = description[kIOPSIsChargedKey as String] as? Bool
+
+            return PowerSourceSnapshot(
+                currentCapacity: description[kIOPSCurrentCapacityKey as String] as? Int,
+                maxCapacity: description[kIOPSMaxCapacityKey as String] as? Int,
+                designCapacity: description["DesignCapacity"] as? Int,
+                isCharging: isCharging,
+                isConnectedToAC: isConnected,
+                isCharged: isCharged,
+                isFinishedCharging: description["IsFinishedCharging"] as? Bool,
+                wattsInput: (description[kIOPSPowerAdapterWattsKey as String] as? Int).map { Double($0) },
+                timeToEmptyMinutes: description[kIOPSTimeToEmptyKey as String] as? Int,
+                timeToFullMinutes: description[kIOPSTimeToFullChargeKey as String] as? Int
+            )
+        }
+
+        return PowerSourceSnapshot()
     }
 
     private func calculateHealth(current: Int, design: Int) -> String {
@@ -203,36 +242,27 @@ final class BatteryManager: ObservableObject {
 
     private func setupPowerSourceNotifications() {
         let context = Unmanaged.passUnretained(self).toOpaque()
-
-        var sourceContext = CFRunLoopSourceContext()
-        sourceContext.info = context
-        sourceContext.perform = { _ in
+        powerSourceRunLoopSource = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            let manager = Unmanaged<BatteryManager>.fromOpaque(context).takeUnretainedValue()
             Task { @MainActor in
-                BatteryManager.shared.refreshBatteryInfo()
+                manager.refreshBatteryInfo()
             }
-        }
+        }, context)?.takeRetainedValue()
 
-        powerSourceRunLoopSource = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &sourceContext)
         if let source = powerSourceRunLoopSource {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+        } else {
+            VoltGuardLogger.debug("Failed to create IOPS run loop notification source", category: .battery)
         }
 
         notificationObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("NSProcessInfoPowerStateDidChangeNotification"),
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            self?.refreshBatteryInfo()
-        }
-    }
-
-    private func startPeriodicUpdates() {
-        timerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await MainActor.run {
-                    self?.refreshBatteryInfo()
-                }
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            Task { @MainActor in
+                self?.refreshBatteryInfo()
             }
         }
     }

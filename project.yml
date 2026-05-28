@@ -44,6 +44,8 @@ targets:
         INFOPLIST_FILE: VoltGuard/Info.plist
         CODE_SIGN_ENTITLEMENTS: VoltGuard/VoltGuard.entitlements
         PRODUCT_NAME: VoltGuard
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: "YES"
     dependencies:
       - target: VoltGuardHelper
         embed: false
@@ -51,7 +53,7 @@ targets:
       - name: "Embed Helper XPC Service"
         script: |
           helper_src="${BUILT_PRODUCTS_DIR}/VoltGuardHelper.xpc"
-          install_dir="${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}/Contents/Library/LaunchServices"
+          install_dir="${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}/Contents/XPCServices"
           if [ -d "${helper_src}" ]; then
             mkdir -p "${install_dir}"
             rm -rf "${install_dir}/VoltGuardHelper.xpc"
@@ -73,7 +75,7 @@ targets:
       - path: VoltGuardCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.voltguard.helper
+        PRODUCT_BUNDLE_IDENTIFIER: com.voltguard.app.VoltGuardHelper
         INFOPLIST_FILE: VoltGuardHelper/Info.plist
         CODE_SIGN_ENTITLEMENTS: VoltGuardHelper/VoltGuardHelper.entitlements
         WRAPPER_EXTENSION: xpc
@@ -81,6 +83,8 @@ targets:
         PRODUCT_NAME: VoltGuardHelper
         COMBINE_HIDPI_IMAGES: "NO"
         GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: "YES"
 
   VoltGuardTests:
     type: bundle.unit-test

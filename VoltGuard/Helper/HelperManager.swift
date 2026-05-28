@@ -1,127 +1,105 @@
 import Foundation
-import ServiceManagement
 
 @MainActor
 final class HelperManager: ObservableObject {
     static let shared = HelperManager()
 
-    private let helperConnection: NSXPCConnection?
-    private let helperProxy: HelperProtocol?
+    private var helperConnection: NSXPCConnection?
 
     @Published private(set) var isHelperInstalled: Bool = false
     @Published private(set) var helperVersion: String = ""
 
-    private let machServiceName = "com.voltguard.helper"
+    private let machServiceName = "com.voltguard.app.VoltGuardHelper"
 
     private init() {
-        let connection = NSXPCConnection(machServiceName: machServiceName)
-        connection.remoteObjectInterface = NSXPCInterface(with: HelperProtocol.self)
-        self.helperConnection = connection
-        self.helperProxy = connection.synchronousRemoteObjectProxyWithErrorHandler { error in
-            VoltGuardLogger.logError(error, context: "Failed to create helper proxy", category: .helper)
-        } as? HelperProtocol
-        connection.interruptionHandler = { [weak self] in
-            VoltGuardLogger.logHelperEvent("XPC connection interrupted")
-            Task { @MainActor in
-                self?.isHelperInstalled = false
-            }
-        }
-        connection.invalidationHandler = { [weak self] in
-            VoltGuardLogger.logHelperEvent("XPC connection invalidated")
-            Task { @MainActor in
-                self?.isHelperInstalled = false
-            }
-        }
-        connection.resume()
-
-        Task {
-            await checkHelperStatus()
-        }
+        // Intentionally do NOT auto-connect.
+        // The helper is not fully configured yet; connecting eagerly causes log spam and repeated interruptions.
     }
 
     deinit {
         helperConnection?.invalidate()
     }
 
+    private func ensureConnection() -> NSXPCConnection {
+        if let existing = helperConnection { return existing }
+
+        VoltGuardLogger.debug("Creating helper XPC connection (on-demand) to \(machServiceName)", category: .xpc)
+        let connection = NSXPCConnection(serviceName: machServiceName)
+        connection.remoteObjectInterface = NSXPCInterface(with: HelperProtocol.self)
+
+        connection.interruptionHandler = { [weak self] in
+            Task { @MainActor in
+                VoltGuardLogger.notice("Helper XPC connection interrupted", category: .xpc)
+                self?.isHelperInstalled = false
+                self?.helperVersion = ""
+                self?.helperConnection?.invalidate()
+                self?.helperConnection = nil
+            }
+        }
+
+        connection.invalidationHandler = { [weak self] in
+            Task { @MainActor in
+                VoltGuardLogger.notice("Helper XPC connection invalidated", category: .xpc)
+                self?.isHelperInstalled = false
+                self?.helperVersion = ""
+                self?.helperConnection = nil
+            }
+        }
+
+        connection.resume()
+        helperConnection = connection
+        return connection
+    }
+
+    private func proxy() throws -> HelperProtocol {
+        let connection = ensureConnection()
+        let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+            VoltGuardLogger.logError(error, context: "Helper proxy error", category: .xpc)
+        }
+        guard let typed = proxy as? HelperProtocol else {
+            throw HelperError.notConnected
+        }
+        return typed
+    }
+
     func checkHelperStatus() async {
         do {
-            let version = try await helperProxy?.getHelperVersion() ?? "0.0.0"
-            await MainActor.run {
-                self.helperVersion = version
-                self.isHelperInstalled = true
-            }
+            let version = try await proxy().getHelperVersion()
+            helperVersion = version
+            isHelperInstalled = true
         } catch {
-            VoltGuardLogger.logHelperEvent("Helper not installed: \(error.localizedDescription)")
-            await MainActor.run {
-                self.isHelperInstalled = false
-                self.helperVersion = ""
-            }
+            VoltGuardLogger.debug("Helper status check failed: \(error.localizedDescription)", category: .xpc)
+            isHelperInstalled = false
+            helperVersion = ""
         }
     }
 
     func installHelper() async -> Bool {
-        if #available(macOS 13.0, *) {
-            do {
-                try SMAppService.daemon(plistName: machServiceName).register()
-                VoltGuardLogger.logHelperEvent("Helper installed via SMAppService")
-                await checkHelperStatus()
-                return true
-            } catch {
-                VoltGuardLogger.logError(error, context: "Failed to install helper via SMAppService", category: .helper)
-            }
-        } else {
-            var authRef: AuthorizationRef?
-            let status = AuthorizationCreate(nil, nil, [], &authRef)
-            guard status == errAuthorizationSuccess, let auth = authRef else {
-                VoltGuardLogger.logHelperEvent("Authorization failed")
-                return false
-            }
-
-            var error: Unmanaged<CFError>?
-            if SMJobBless(kSMDomainSystemLaunchd, machServiceName as CFString, auth, &error) {
-                VoltGuardLogger.logHelperEvent("Helper installed via SMJobBless")
-                await checkHelperStatus()
-                return true
-            } else {
-                let errDesc = error?.takeRetainedValue().localizedDescription ?? "Unknown error"
-                VoltGuardLogger.logHelperEvent("SMJobBless failed: \(errDesc)")
-            }
-        }
-        return false
+        await checkHelperStatus()
+        return isHelperInstalled
     }
 
     func uninstallHelper() async -> Bool {
-        if #available(macOS 13.0, *) {
-            do {
-                try await SMAppService.daemon(plistName: machServiceName).unregister()
-                await MainActor.run { self.isHelperInstalled = false }
-                return true
-            } catch {
-                VoltGuardLogger.logError(error, context: "Failed to uninstall helper", category: .helper)
-            }
-        }
-        return false
+        isHelperInstalled = false
+        helperVersion = ""
+        helperConnection?.invalidate()
+        helperConnection = nil
+        return true
     }
 
     func setChargeLimit(percentage: Int, hysteresis: Int) async throws -> Bool {
-        guard let proxy = helperProxy else {
-            throw HelperError.notConnected
-        }
-        return try await proxy.setChargeLimit(percentage: percentage, hysteresis: hysteresis)
+        guard isHelperInstalled else { throw HelperError.notConnected }
+        return try await proxy().setChargeLimit(percentage: percentage, hysteresis: hysteresis)
     }
 
     func setChargingEnabled(_ enabled: Bool) async throws -> Bool {
-        guard let proxy = helperProxy else {
-            throw HelperError.notConnected
-        }
-        return try await proxy.setChargingEnabled(enabled)
+        guard isHelperInstalled else { throw HelperError.notConnected }
+        return try await proxy().setChargingEnabled(enabled)
     }
 
     func setLowPowerMode(enabled: Bool) async throws -> Bool {
-        guard let proxy = helperProxy else {
-            throw HelperError.notConnected
-        }
-        return try await proxy.setLowPowerMode(enabled: enabled)
+        guard isHelperInstalled else { throw HelperError.notConnected }
+        return try await proxy().setLowPowerMode(enabled: enabled)
     }
 }
 

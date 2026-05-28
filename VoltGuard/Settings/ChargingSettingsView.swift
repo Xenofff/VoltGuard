@@ -3,7 +3,12 @@ import SwiftUI
 
 struct ChargingSettingsView: View {
     @EnvironmentObject var settings: AppSettings
-    @StateObject private var chargingController = ChargingController.shared
+    @ObservedObject private var chargingController = ChargingController.shared
+
+    @State private var limitDraft: Double = 80
+    @State private var hysteresisDraft: Double = 5
+    @State private var limitUpdateTask: Task<Void, Never>?
+    @State private var hysteresisUpdateTask: Task<Void, Never>?
 
     var body: some View {
         if #available(macOS 13.0, *) {
@@ -47,23 +52,28 @@ struct ChargingSettingsView: View {
                         HStack {
                             Text("Charge Limit")
                             Spacer()
-                            Text("\(settings.chargeLimitPercentage)%")
+                            Text("\(Int(limitDraft))%")
                                 .bold()
                                 .foregroundColor(.blue)
                         }
 
                         Slider(
-                            value: Binding(
-                                get: { Double(settings.chargeLimitPercentage) },
-                                set: {
-                                    settings.chargeLimitPercentage = Int($0)
-                                    chargingController.updateLimit(newLimit: Int($0))
-                                }
-                            ),
+                            value: $limitDraft,
                             in: 50...100,
                             step: 1
                         )
                         .accentColor(.blue)
+                        .onChange(of: limitDraft) { newValue in
+                            limitUpdateTask?.cancel()
+                            limitUpdateTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 200_000_000)
+                                let value = Int(newValue.rounded())
+                                if value != settings.chargeLimitPercentage {
+                                    settings.chargeLimitPercentage = value
+                                }
+                                chargingController.updateLimit(newLimit: value)
+                            }
+                        }
 
                         HStack {
                             Text("50%")
@@ -79,7 +89,7 @@ struct ChargingSettingsView: View {
                         HStack {
                             Text("Hysteresis")
                             Spacer()
-                            Text("\(settings.hysteresisPercentage)%")
+                            Text("\(Int(hysteresisDraft))%")
                                 .bold()
                                 .foregroundColor(.blue)
                         }
@@ -88,17 +98,22 @@ struct ChargingSettingsView: View {
                             .foregroundColor(.secondary)
 
                         Slider(
-                            value: Binding(
-                                get: { Double(settings.hysteresisPercentage) },
-                                set: {
-                                    settings.hysteresisPercentage = Int($0)
-                                    chargingController.updateLimit(newLimit: settings.chargeLimitPercentage)
-                                }
-                            ),
+                            value: $hysteresisDraft,
                             in: 1...15,
                             step: 1
                         )
                         .accentColor(.blue)
+                        .onChange(of: hysteresisDraft) { newValue in
+                            hysteresisUpdateTask?.cancel()
+                            hysteresisUpdateTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 200_000_000)
+                                let value = Int(newValue.rounded())
+                                if value != settings.hysteresisPercentage {
+                                    settings.hysteresisPercentage = value
+                                }
+                                chargingController.updateLimit(newLimit: settings.chargeLimitPercentage)
+                            }
+                        }
                     }
                     .padding(.leading)
                 }
@@ -167,6 +182,20 @@ struct ChargingSettingsView: View {
                 }
             } header: {
                 Label("Quick Actions", systemImage: "forward.fill")
+            }
+        }
+        .onAppear {
+            limitDraft = Double(settings.chargeLimitPercentage)
+            hysteresisDraft = Double(settings.hysteresisPercentage)
+        }
+        .onChange(of: settings.chargeLimitPercentage) { newValue in
+            if Int(limitDraft) != newValue {
+                limitDraft = Double(newValue)
+            }
+        }
+        .onChange(of: settings.hysteresisPercentage) { newValue in
+            if Int(hysteresisDraft) != newValue {
+                hysteresisDraft = Double(newValue)
             }
         }
     }

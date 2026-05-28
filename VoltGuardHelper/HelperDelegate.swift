@@ -4,9 +4,12 @@ import IOKit.ps
 
 class HelperDelegate: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        NSLog("[VoltGuardHelper] DELEGATE: shouldAcceptNewConnection called — new connection from host")
         newConnection.exportedInterface = NSXPCInterface(with: HelperProtocol.self)
         newConnection.exportedObject = self
+        NSLog("[VoltGuardHelper] DELEGATE: exportedInterface and exportedObject set, calling resume()")
         newConnection.resume()
+        NSLog("[VoltGuardHelper] DELEGATE: connection resumed, returning true")
         return true
     }
 }
@@ -149,6 +152,14 @@ extension HelperDelegate: HelperProtocol {
     }
 
     private func readBatteryInfo() -> HelperBatteryInfo {
+        let info = readBatteryInfoFromPowerSources()
+        if info.cycleCount > 0 || info.temperature > 0 || info.currentCapacity > 0 {
+            return info
+        }
+        return readBatteryInfoFromIOKit()
+    }
+
+    private func readBatteryInfoFromPowerSources() -> HelperBatteryInfo {
         let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue()
         guard let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef],
               let source = sources.first,
@@ -159,7 +170,7 @@ extension HelperDelegate: HelperProtocol {
         let currentCapacity = description[kIOPSCurrentCapacityKey] as? Int ?? 0
         let maxCapacity = description[kIOPSMaxCapacityKey] as? Int ?? 0
         let designCapacity = description["DesignCapacity"] as? Int ?? maxCapacity
-        let cycleCount = description["Cycle Count"] as? Int ?? 0
+        let cycleCount = description["CycleCount"] as? Int ?? 0
         let temperatureRaw = description[kIOPSTemperatureKey] as? Int ?? 0
         let isCharging = description[kIOPSIsChargingKey] as? Bool ?? false
         let isConnected = description[kIOPSPowerSourceStateKey] as? String == "AC Power"
@@ -185,6 +196,58 @@ extension HelperDelegate: HelperProtocol {
             timeRemaining: TimeInterval((description[kIOPSTimeToEmptyKey] as? Int ?? 0) * 60),
             timeToFull: TimeInterval((description[kIOPSTimeToFullChargeKey] as? Int ?? 0) * 60),
             isCharging: isCharging,
+            batteryHealth: "",
+            batteryHealthPercentage: designCapacity > 0 ? Int((Double(maxCapacity) / Double(designCapacity)) * 100.0) : 100
+        )
+    }
+
+    private func readBatteryInfoFromIOKit() -> HelperBatteryInfo {
+        let service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != IO_OBJECT_NULL else {
+            logHelperEvent("AppleSmartBattery service not found for IOKit read")
+            return .empty
+        }
+        defer { IOObjectRelease(service) }
+
+        var properties: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let props = properties?.takeRetainedValue() as? [String: Any] else {
+            logHelperEvent("Failed to read IOKit battery properties")
+            return .empty
+        }
+
+        let currentCapacity = props["AppleRawCurrentCapacity"] as? Int ?? 0
+        let maxCapacity = props["AppleRawMaxCapacity"] as? Int ?? 0
+        let designCapacity = props["DesignCapacity"] as? Int ?? maxCapacity
+        let cycleCount = props["CycleCount"] as? Int ?? 0
+        let tempRaw = props["Temperature"] as? Int ?? 0
+        let isChargingVal = props["IsCharging"] as? Bool ?? false
+        let isConnectedVal = props["ExternalConnected"] as? Bool ?? false
+        let isFullyChargedVal = props["FullyCharged"] as? Bool ?? false
+
+        let chargingState: HelperChargingState = {
+            if isFullyChargedVal || (isConnectedVal && !isChargingVal && currentCapacity >= maxCapacity - 1) {
+                return .fullyCharged
+            }
+            if isChargingVal { return .charging }
+            if isConnectedVal { return .paused }
+            return .discharging
+        }()
+
+        return HelperBatteryInfo(
+            currentCapacity: currentCapacity,
+            maxCapacity: maxCapacity,
+            designCapacity: designCapacity,
+            cycleCount: cycleCount,
+            temperature: Double(tempRaw) / 100.0,
+            voltage: (props["Voltage"] as? Int).map { Double($0) / 1000.0 } ?? 0,
+            amperage: props["Amperage"] as? Int ?? 0,
+            chargingState: chargingState,
+            powerSource: isConnectedVal ? .acPower : .batteryPower,
+            wattsInput: (props["SystemPower"] as? Int).map { Double($0) / 1000.0 } ?? 0,
+            timeRemaining: TimeInterval((props["TimeRemaining"] as? Int ?? 0) * 60),
+            timeToFull: TimeInterval((props["AvgTimeToFull"] as? Int ?? 0) * 60),
+            isCharging: isChargingVal,
             batteryHealth: "",
             batteryHealthPercentage: designCapacity > 0 ? Int((Double(maxCapacity) / Double(designCapacity)) * 100.0) : 100
         )

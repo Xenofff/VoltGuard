@@ -71,15 +71,17 @@ struct ProtectionSettingsView: View {
         Divider()
 
         Section {
-            Toggle(isOn: Binding(
-                get: { settings.chargeLimitEnabled },
-                set: { ChargingController.shared.toggleChargeLimit($0) }
-            )) {
+            Toggle(isOn: $settings.chargeLimitEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Overcharge Protection")
                     Text("Prevent charging beyond the set limit")
                         .font(.caption)
                         .foregroundColor(.secondary)
+                }
+            }
+            .onChange(of: settings.chargeLimitEnabled) { newValue in
+                DispatchQueue.main.async {
+                    ChargingController.shared.toggleChargeLimit(newValue)
                 }
             }
         } header: {

@@ -11,6 +11,9 @@ struct MenuBarPopoverView: View {
     @State private var showingSettings = false
     @State private var showingCalibration = false
     @State private var showingAnalytics = false
+    @State private var limitDraft: Double = 80
+    @State private var limitUpdateTask: Task<Void, Never>?
+    @State private var lowPowerModeState: LowPowerModeState = .unavailable
 
     var body: some View {
         ScrollView {
@@ -30,6 +33,15 @@ struct MenuBarPopoverView: View {
         .background(
             VisualEffectView(material: .popover, blendingMode: .behindWindow)
         )
+        .onAppear {
+            limitDraft = Double(settings.chargeLimitPercentage)
+            lowPowerModeState = chargingController.getLowPowerModeState()
+        }
+        .onChange(of: settings.chargeLimitPercentage) { newValue in
+            if Int(limitDraft) != newValue {
+                limitDraft = Double(newValue)
+            }
+        }
     }
 
     private var headerSection: some View {
@@ -156,7 +168,7 @@ struct MenuBarPopoverView: View {
 
             VStack(spacing: 4) {
                 HStack {
-                    Text("\(settings.chargeLimitPercentage)%")
+                    Text("\(Int(limitDraft))%")
                         .font(.title2)
                         .bold()
                         .foregroundColor(.blue)
@@ -167,14 +179,22 @@ struct MenuBarPopoverView: View {
                 }
 
                 Slider(
-                    value: Binding(
-                        get: { Double(settings.chargeLimitPercentage) },
-                        set: { chargingController.updateLimit(newLimit: Int($0)) }
-                    ),
+                    value: $limitDraft,
                     in: 50...100,
                     step: 1
                 )
                 .accentColor(.blue)
+                .onChange(of: limitDraft) { newValue in
+                    limitUpdateTask?.cancel()
+                    limitUpdateTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        let value = Int(newValue.rounded())
+                        if value != settings.chargeLimitPercentage {
+                            settings.chargeLimitPercentage = value
+                        }
+                        chargingController.updateLimit(newLimit: value)
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -224,12 +244,17 @@ struct MenuBarPopoverView: View {
             }
 
             menuButton(
-                title: chargingController.getLowPowerModeState() == .on ? "Disable Low Power Mode" : "Enable Low Power Mode",
-                subtitle: chargingController.getLowPowerModeState() == .on ? "Restore normal performance" : "Reduce power consumption",
-                icon: chargingController.getLowPowerModeState() == .on ? "sun.max.fill" : "moon.fill",
-                color: chargingController.getLowPowerModeState() == .on ? .orange : .purple
+                title: lowPowerModeState == .on ? "Disable Low Power Mode" : "Enable Low Power Mode",
+                subtitle: lowPowerModeState == .on ? "Restore normal performance" : "Reduce power consumption",
+                icon: lowPowerModeState == .on ? "sun.max.fill" : "moon.fill",
+                color: lowPowerModeState == .on ? .orange : .purple
             ) {
-                Task { await chargingController.toggleLowPowerMode() }
+                Task {
+                    _ = await chargingController.toggleLowPowerMode()
+                    await MainActor.run {
+                        lowPowerModeState = chargingController.getLowPowerModeState()
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)

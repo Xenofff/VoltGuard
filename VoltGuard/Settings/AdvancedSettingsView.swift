@@ -3,7 +3,7 @@ import SwiftUI
 
 struct AdvancedSettingsView: View {
     @EnvironmentObject var settings: AppSettings
-    @StateObject private var helperManager = HelperManager.shared
+    @ObservedObject private var helperManager = HelperManager.shared
 
     @State private var showingHelperInstallAlert = false
     @State private var showingResetAlert = false
@@ -18,6 +18,11 @@ struct AdvancedSettingsView: View {
             }
         }
         .modifier(HelperInstallAlert(showing: $showingHelperInstallAlert, message: helperInstallMessage))
+        .onAppear {
+            Task { @MainActor in
+                await helperManager.checkHelperStatus()
+            }
+        }
     }
 
     @available(macOS 13.0, *)

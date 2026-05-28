@@ -5,6 +5,8 @@ enum LogCategory: String {
     case general = "General"
     case battery = "Battery"
     case charging = "Charging"
+    case ui = "UI"
+    case xpc = "XPC"
     case helper = "Helper"
     case menuBar = "MenuBar"
     case analytics = "Analytics"
